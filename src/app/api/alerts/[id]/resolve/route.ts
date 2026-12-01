@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireSessionOrToken, UnauthorizedError } from "@/lib/auth";
+import { authenticate } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { placeLabel, recordChange } from "@/lib/audit";
 
 const schema = z.object({
   resolution: z.enum(["acknowledged", "ignored", "manual-reverted"]),
@@ -12,15 +13,8 @@ export async function POST(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> }
 ) {
-  let actor: { kind: string; email: string };
-  try {
-    actor = await requireSessionOrToken(req);
-  } catch (e) {
-    if (e instanceof UnauthorizedError) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    throw e;
-  }
+  const actor = await authenticate(req);
+  if (actor instanceof NextResponse) return actor;
 
   let body: z.infer<typeof schema>;
   try {
@@ -30,7 +24,13 @@ export async function POST(
   }
 
   const { id } = await ctx.params;
-  const alert = await prisma.alert.findUnique({ where: { id } });
+  const alert = await prisma.alert.findUnique({
+    where: { id },
+    include: {
+      account: { select: { id: true, businessName: true } },
+      zone: { select: { id: true, name: true } },
+    },
+  });
   if (!alert) return NextResponse.json({ error: "Not found" }, { status: 404 });
   if (alert.resolvedAt) {
     return NextResponse.json(
@@ -47,6 +47,16 @@ export async function POST(
       resolvedAt: new Date(),
       resolvedBy: actor.email,
     },
+  });
+
+  await recordChange(actor, {
+    action: "alert.resolve",
+    accountId: alert.accountId,
+    zoneId: alert.zoneId,
+    summary:
+      `marked ${alert.action} alert on ${placeLabel(alert.account, alert.zone)} as ${body.resolution}` +
+      (body.note ? ` ("${body.note.slice(0, 120)}")` : ""),
+    details: { alertId: id, resolution: body.resolution, note: body.note ?? null },
   });
 
   return NextResponse.json(updated);

@@ -22,6 +22,9 @@ services:
         sync: false
       - key: AGENT_API_TOKEN
         sync: false
+      # Named agent tokens, "name:token" comma-separated (e.g. nina:<64 hex>).
+      - key: AGENT_TOKENS
+        sync: false
       - key: CHAT_WEBHOOK_URL
         sync: false
       - key: TELEGRAM_BOT_TOKEN

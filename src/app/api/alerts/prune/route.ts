@@ -12,8 +12,9 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireSessionOrToken, UnauthorizedError } from "@/lib/auth";
+import { authenticate } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { recordChange } from "@/lib/audit";
 
 const schema = z.object({
   beforeIso: z.string().datetime(),
@@ -22,14 +23,8 @@ const schema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  try {
-    await requireSessionOrToken(req);
-  } catch (e) {
-    if (e instanceof UnauthorizedError) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    throw e;
-  }
+  const actor = await authenticate(req);
+  if (actor instanceof NextResponse) return actor;
 
   let body: z.infer<typeof schema>;
   try {
@@ -51,6 +46,17 @@ export async function POST(req: NextRequest) {
 
   const before = await prisma.alert.count({ where });
   const deleted = await prisma.alert.deleteMany({ where });
+
+  if (deleted.count > 0) {
+    await recordChange(actor, {
+      action: "alerts.prune",
+      summary:
+        `deleted ${deleted.count} alert${deleted.count === 1 ? "" : "s"} older than ${body.beforeIso}` +
+        (body.action ? ` (action ${body.action})` : "") +
+        (body.onlyUnresolved ? " (open ones only)" : ""),
+      details: body,
+    });
+  }
 
   return NextResponse.json({
     matched: before,

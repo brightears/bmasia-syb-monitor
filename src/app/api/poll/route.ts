@@ -9,18 +9,12 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireSessionOrToken, UnauthorizedError } from "@/lib/auth";
+import { authenticate } from "@/lib/auth";
 import { pollAllMonitoredAccounts } from "@/lib/poll-core";
 
 export async function POST(req: NextRequest) {
-  try {
-    await requireSessionOrToken(req);
-  } catch (e) {
-    if (e instanceof UnauthorizedError) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    throw e;
-  }
+  const auth = await authenticate(req);
+  if (auth instanceof NextResponse) return auth;
   try {
     const results = await pollAllMonitoredAccounts();
     return NextResponse.json({ results });

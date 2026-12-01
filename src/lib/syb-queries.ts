@@ -5,7 +5,7 @@
  * with a `mutate*` prefix so callers grep-find them and gate properly.
  */
 
-import { graphql } from "./syb";
+import { graphql, SybError } from "./syb";
 
 // ───────────────────────────── Types ─────────────────────────────
 
@@ -488,4 +488,123 @@ export async function getSoundZonePlayFrom(
     name: pf.name ?? null,
     typeName: pf.__typename ?? null,
   };
+}
+
+// ───────────────────────────── Source lookups (read-only) ─────────────────────────────
+
+export interface SybSource {
+  id: string;
+  name: string | null;
+  /** "Playlist" | "Schedule" — same as the playFrom __typename. */
+  type: "Playlist" | "Schedule";
+}
+
+const PLAYLIST_BY_ID_QUERY = `
+  query PlaylistById($id: ID!) { playlist(id: $id) { id name } }
+`;
+const SCHEDULE_BY_ID_QUERY = `
+  query ScheduleById($id: ID!) { schedule(id: $id) { id name } }
+`;
+
+/**
+ * Look up a playlist or schedule by ID so a baseline set by ID gets a real name
+ * and type (and a bad ID is caught before it becomes a baseline). Tries playlist
+ * first, then schedule. Returns null when neither resolves.
+ */
+export async function resolveSource(id: string): Promise<SybSource | null> {
+  // A GraphQL-level error (e.g. "not found" / wrong node type) means "not this
+  // kind of source". Anything else (missing token, HTTP failure) is rethrown so
+  // an outage isn't reported as a bad ID.
+  const notFound = (e: unknown) => e instanceof SybError && e.errors !== undefined && e.status === undefined;
+  try {
+    const d = await graphql<{ playlist: { id: string; name?: string | null } | null }>(
+      PLAYLIST_BY_ID_QUERY,
+      { id }
+    );
+    if (d.playlist?.id) return { id: d.playlist.id, name: d.playlist.name ?? null, type: "Playlist" };
+  } catch (e) {
+    if (!notFound(e)) throw e;
+  }
+  try {
+    const d = await graphql<{ schedule: { id: string; name?: string | null } | null }>(
+      SCHEDULE_BY_ID_QUERY,
+      { id }
+    );
+    if (d.schedule?.id) return { id: d.schedule.id, name: d.schedule.name ?? null, type: "Schedule" };
+  } catch (e) {
+    if (!notFound(e)) throw e;
+  }
+  return null;
+}
+
+const MUSIC_LIBRARY_PLAYLISTS_QUERY = `
+  query LibraryPlaylists($id: ID!, $first: Int!, $after: String) {
+    account(id: $id) {
+      musicLibrary {
+        playlists(first: $first, after: $after) {
+          edges { node { id name } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+  }
+`;
+const MUSIC_LIBRARY_SCHEDULES_QUERY = `
+  query LibrarySchedules($id: ID!, $first: Int!, $after: String) {
+    account(id: $id) {
+      musicLibrary {
+        schedules(first: $first, after: $after) {
+          edges { node { id name } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+  }
+`;
+
+type LibraryConn = {
+  edges: Array<{ node: { id: string; name?: string | null } }>;
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
+async function pageLibrary(
+  query: string,
+  field: "playlists" | "schedules",
+  accountId: string,
+  maxPages: number
+): Promise<{ items: Array<{ id: string; name: string | null }>; truncated: boolean }> {
+  const items: Array<{ id: string; name: string | null }> = [];
+  let after: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    const data: { account: { musicLibrary: Record<string, LibraryConn | undefined> | null } | null } =
+      await graphql(query, { id: accountId, first: 100, after });
+    const conn = data.account?.musicLibrary?.[field];
+    if (!conn) break;
+    for (const e of conn.edges) items.push({ id: e.node.id, name: e.node.name ?? null });
+    const next = conn.pageInfo.endCursor;
+    if (!conn.pageInfo.hasNextPage || !next || next === after) {
+      return { items, truncated: false };
+    }
+    after = next;
+  }
+  return { items, truncated: true };
+}
+
+/**
+ * The playlists + schedules saved in an account's SYB music library — the
+ * sources a zone baseline can point at without extra lookups. Read-only.
+ */
+export async function listAccountSources(
+  accountId: string,
+  maxPages = 10
+): Promise<{
+  playlists: Array<{ id: string; name: string | null }>;
+  schedules: Array<{ id: string; name: string | null }>;
+  truncated: boolean;
+}> {
+  const [p, s] = await Promise.all([
+    pageLibrary(MUSIC_LIBRARY_PLAYLISTS_QUERY, "playlists", accountId, maxPages),
+    pageLibrary(MUSIC_LIBRARY_SCHEDULES_QUERY, "schedules", accountId, maxPages),
+  ]);
+  return { playlists: p.items, schedules: s.items, truncated: p.truncated || s.truncated };
 }
