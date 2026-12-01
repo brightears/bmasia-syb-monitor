@@ -9,20 +9,24 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireSessionOrToken, UnauthorizedError } from "@/lib/auth";
+import { authenticate } from "@/lib/auth";
+import { recordChange } from "@/lib/audit";
 import { pollAllMonitoredAccounts } from "@/lib/poll-core";
 
 export async function POST(req: NextRequest) {
-  try {
-    await requireSessionOrToken(req);
-  } catch (e) {
-    if (e instanceof UnauthorizedError) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    throw e;
-  }
+  const auth = await authenticate(req);
+  if (auth instanceof NextResponse) return auth;
   try {
     const results = await pollAllMonitoredAccounts();
+    await recordChange(auth, {
+      action: "poll.all",
+      summary: `polled all monitored accounts (${results.length})`,
+      notify: false,
+      details: {
+        accounts: results.length,
+        autoReverted: results.reduce((n, r) => n + (r.autoReverted ?? 0), 0),
+      },
+    });
     return NextResponse.json({ results });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });

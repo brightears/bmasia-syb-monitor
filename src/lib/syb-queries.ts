@@ -5,7 +5,7 @@
  * with a `mutate*` prefix so callers grep-find them and gate properly.
  */
 
-import { graphql } from "./syb";
+import { graphql, SybError } from "./syb";
 
 // ───────────────────────────── Types ─────────────────────────────
 
@@ -488,4 +488,197 @@ export async function getSoundZonePlayFrom(
     name: pf.name ?? null,
     typeName: pf.__typename ?? null,
   };
+}
+
+// ───────────────────────────── Source lookups (read-only) ─────────────────────────────
+
+export interface SybSource {
+  id: string;
+  name: string | null;
+  /** "Playlist" | "Schedule" — same as the playFrom __typename. */
+  type: "Playlist" | "Schedule";
+}
+
+const PLAYLIST_BY_ID_QUERY = `
+  query PlaylistById($id: ID!) { playlist(id: $id) { id name } }
+`;
+const SCHEDULE_BY_ID_QUERY = `
+  query ScheduleById($id: ID!) { schedule(id: $id) { id name } }
+`;
+
+export type SourceLookupFailure = "rate_limited" | "forbidden" | "error";
+
+/** A source lookup that failed for a reason other than "no such ID". */
+export class SourceLookupError extends Error {
+  kind: SourceLookupFailure;
+  constructor(kind: SourceLookupFailure, message: string) {
+    super(message);
+    this.name = "SourceLookupError";
+    this.kind = kind;
+  }
+}
+
+type LookupOutcome =
+  | { kind: "found"; source: SybSource }
+  | { kind: "not_found" }
+  | { kind: SourceLookupFailure; message: string };
+
+const NOT_FOUND_RE =
+  /not[ _-]?found|no such|does ?n[o']t exist|unknown (id|node)|invalid (id|global id)|could not (find|resolve|decode)|malformed|expected .*(playlist|schedule)|is not a (playlist|schedule)|wrong type/i;
+const RATE_LIMIT_RE = /rate.?limit|too many requests|throttl|quota/i;
+const FORBIDDEN_RE = /forbidden|unauthori[sz]ed|permission|not allowed|access denied/i;
+
+/** Sort one failed SYB call into not-found / rate-limited / forbidden / other. */
+function classifySybFailure(e: unknown): LookupOutcome {
+  if (!(e instanceof SybError)) {
+    return { kind: "error", message: (e as Error)?.message ?? String(e) };
+  }
+  const msgs = Array.isArray(e.errors)
+    ? (e.errors as Array<{ message?: string; extensions?: { code?: string } }>)
+        .map((x) => `${x.message ?? ""} ${x.extensions?.code ?? ""}`)
+        .join("; ")
+    : "";
+  const text = `${e.message} ${msgs}`;
+  if (e.status === 429 || RATE_LIMIT_RE.test(text)) return { kind: "rate_limited", message: e.message };
+  if (e.status === 401 || e.status === 403 || FORBIDDEN_RE.test(text)) {
+    return { kind: "forbidden", message: e.message };
+  }
+  if (e.status === 404 || (e.status === undefined && e.errors !== undefined && NOT_FOUND_RE.test(text))) {
+    return { kind: "not_found" };
+  }
+  // Other HTTP 4xx whose body says the ID doesn't exist (SYB may answer a bad ID with 400).
+  if (e.status !== undefined && e.status >= 400 && e.status < 500 && NOT_FOUND_RE.test(text)) {
+    return { kind: "not_found" };
+  }
+  return { kind: "error", message: e.message };
+}
+
+async function lookup(
+  query: string,
+  field: "playlist" | "schedule",
+  type: SybSource["type"],
+  id: string
+): Promise<LookupOutcome> {
+  try {
+    const d = await graphql<Record<string, { id?: string; name?: string | null } | null>>(query, { id });
+    const node = d[field];
+    if (node?.id) return { kind: "found", source: { id: node.id, name: node.name ?? null, type } };
+    return { kind: "not_found" };
+  } catch (e) {
+    return classifySybFailure(e);
+  }
+}
+
+/**
+ * Look up a playlist or schedule by ID so a baseline gets the ID, name and type
+ * SYB has on record (and a bad ID is caught before it becomes a baseline).
+ * Both lookups run unless the playlist one finds it; a not-found on either
+ * (GraphQL error or HTTP 404) doesn't stop the other.
+ *
+ * Returns null only when both say "not found". Throws SourceLookupError when
+ * neither found it and at least one failed for another reason: rate limit,
+ * permission, or anything else (outage, missing token).
+ */
+export async function resolveSource(id: string): Promise<SybSource | null> {
+  const p = await lookup(PLAYLIST_BY_ID_QUERY, "playlist", "Playlist", id);
+  if (p.kind === "found") return p.source;
+  const s = await lookup(SCHEDULE_BY_ID_QUERY, "schedule", "Schedule", id);
+  if (s.kind === "found") return s.source;
+
+  const failures = [p, s].filter(
+    (o): o is { kind: SourceLookupFailure; message: string } =>
+      o.kind === "rate_limited" || o.kind === "forbidden" || o.kind === "error"
+  );
+  if (failures.length === 0) return null;
+  const pick = (k: SourceLookupFailure) => failures.find((f) => f.kind === k);
+  const rl = pick("rate_limited");
+  if (rl) {
+    throw new SourceLookupError(
+      "rate_limited",
+      `SYB is rate-limiting the monitor; couldn't check source ${id}. Try again in a minute. (${rl.message})`
+    );
+  }
+  const fb = pick("forbidden");
+  if (fb) {
+    throw new SourceLookupError(
+      "forbidden",
+      `SYB refused the lookup of source ${id} (permission). The monitor's SYB token may not see it. (${fb.message})`
+    );
+  }
+  throw new SourceLookupError(
+    "error",
+    `Couldn't check source ${id} in SYB: ${failures[0].message}`
+  );
+}
+
+const MUSIC_LIBRARY_PLAYLISTS_QUERY = `
+  query LibraryPlaylists($id: ID!, $first: Int!, $after: String) {
+    account(id: $id) {
+      musicLibrary {
+        playlists(first: $first, after: $after) {
+          edges { node { id name } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+  }
+`;
+const MUSIC_LIBRARY_SCHEDULES_QUERY = `
+  query LibrarySchedules($id: ID!, $first: Int!, $after: String) {
+    account(id: $id) {
+      musicLibrary {
+        schedules(first: $first, after: $after) {
+          edges { node { id name } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+  }
+`;
+
+type LibraryConn = {
+  edges: Array<{ node: { id: string; name?: string | null } }>;
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
+async function pageLibrary(
+  query: string,
+  field: "playlists" | "schedules",
+  accountId: string,
+  maxPages: number
+): Promise<{ items: Array<{ id: string; name: string | null }>; truncated: boolean }> {
+  const items: Array<{ id: string; name: string | null }> = [];
+  let after: string | null = null;
+  for (let page = 0; page < maxPages; page++) {
+    const data: { account: { musicLibrary: Record<string, LibraryConn | undefined> | null } | null } =
+      await graphql(query, { id: accountId, first: 100, after });
+    const conn = data.account?.musicLibrary?.[field];
+    if (!conn) break;
+    for (const e of conn.edges) items.push({ id: e.node.id, name: e.node.name ?? null });
+    const next = conn.pageInfo.endCursor;
+    if (!conn.pageInfo.hasNextPage || !next || next === after) {
+      return { items, truncated: false };
+    }
+    after = next;
+  }
+  return { items, truncated: true };
+}
+
+/**
+ * The playlists + schedules saved in an account's SYB music library — the
+ * sources a zone baseline can point at without extra lookups. Read-only.
+ */
+export async function listAccountSources(
+  accountId: string,
+  maxPages = 10
+): Promise<{
+  playlists: Array<{ id: string; name: string | null }>;
+  schedules: Array<{ id: string; name: string | null }>;
+  truncated: boolean;
+}> {
+  const [p, s] = await Promise.all([
+    pageLibrary(MUSIC_LIBRARY_PLAYLISTS_QUERY, "playlists", accountId, maxPages),
+    pageLibrary(MUSIC_LIBRARY_SCHEDULES_QUERY, "schedules", accountId, maxPages),
+  ]);
+  return { playlists: p.items, schedules: s.items, truncated: p.truncated || s.truncated };
 }

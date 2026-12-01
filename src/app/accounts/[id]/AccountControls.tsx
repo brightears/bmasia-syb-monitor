@@ -74,7 +74,9 @@ export default function AccountControls(props: Props) {
   }
 
   async function captureBaseline(zoneId: string) {
-    await patchZone(zoneId, { captureBaseline: true }, `cap:${zoneId}`);
+    // allowStale keeps the dashboard's old behaviour: if SYB can't be read,
+    // capture the last-synced source rather than fail.
+    await patchZone(zoneId, { captureBaseline: true, allowStale: true }, `cap:${zoneId}`);
   }
 
   async function applyPrevention() {

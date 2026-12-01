@@ -47,6 +47,7 @@ model Zone {
   id                   String  @id // SYB zone ID
   accountId            String
   name                 String
+  locationName         String? // SYB location, to tell same-named zones apart (set on sync)
   monitored            Boolean @default(false)
 
   // Approved baseline
@@ -125,4 +126,24 @@ model AppliedSetting {
   account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
   @@index([accountId, settingName])
+}
+
+model AuditEvent {
+  // Who changed what, from the dashboard or the API. One row per write request.
+  // No foreign keys on purpose: the record must outlive a deleted account/zone.
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now())
+  actor     String   // user email | "<name> (agent)" | agent@bmasiamusic.com (shared token)
+  actorKind String   // session | agent
+  action    String   // account.add | account.update | account.delete | account.sync | zone.update | zones.bulk_update | prevention.apply | zone.revert | alert.resolve | alerts.prune | user.create
+  accountId String?
+  zoneId    String?
+  summary   String   // one line, e.g. "set baseline of Acme / Lobby to Chill Mix"
+  details   Json?
+  ok        Boolean  @default(true)
+  notice    String?  // agent writes: where the notice went ("chat,telegram") or why it didn't
+
+  @@index([createdAt])
+  @@index([accountId, createdAt])
+  @@index([actor, createdAt])
 }

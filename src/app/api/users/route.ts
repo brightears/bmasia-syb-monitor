@@ -9,13 +9,9 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import {
-  hashPassword,
-  isEmailAllowed,
-  requireSessionOrToken,
-  UnauthorizedError,
-} from "@/lib/auth";
+import { authenticate, hashPassword, isEmailAllowed } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { recordChange } from "@/lib/audit";
 
 const schema = z.object({
   email: z.string().email(),
@@ -25,15 +21,8 @@ const schema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  let actor: { kind: string; email: string; role: string };
-  try {
-    actor = await requireSessionOrToken(req);
-  } catch (e) {
-    if (e instanceof UnauthorizedError) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    throw e;
-  }
+  const actor = await authenticate(req);
+  if (actor instanceof NextResponse) return actor;
 
   if (actor.kind === "session" && actor.role !== "admin") {
     return NextResponse.json(
@@ -74,6 +63,12 @@ export async function POST(req: NextRequest) {
     },
   });
 
+  await recordChange(actor, {
+    action: "user.create",
+    summary: `created dashboard login ${user.email} (${user.role})`,
+    details: { userId: user.id, email: user.email, role: user.role },
+  });
+
   return NextResponse.json({
     id: user.id,
     email: user.email,
@@ -83,15 +78,8 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
-  let actor: { kind: string; email: string; role: string };
-  try {
-    actor = await requireSessionOrToken(req);
-  } catch (e) {
-    if (e instanceof UnauthorizedError) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-    throw e;
-  }
+  const actor = await authenticate(req);
+  if (actor instanceof NextResponse) return actor;
   if (actor.kind === "session" && actor.role !== "admin") {
     return NextResponse.json({ error: "Admin role required" }, { status: 403 });
   }
