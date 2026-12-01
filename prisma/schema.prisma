@@ -47,6 +47,7 @@ model Zone {
   id                   String  @id // SYB zone ID
   accountId            String
   name                 String
+  locationName         String? // SYB location, to tell same-named zones apart (set on sync)
   monitored            Boolean @default(false)
 
   // Approved baseline

@@ -27,10 +27,14 @@ WHAT THE MONITOR DOES (read this before changing anything)
     `account` before you change it, and tell the requester what you did.
 
 NAMING ACCOUNTS AND ZONES
-    ACCOUNT can be the SYB account ID, the exact business name, or any part of
-    the name that matches only one tracked account (case and accents ignored).
-    ZONE works the same way within that account. If a name matches more than one,
-    the command fails and lists the candidates. Use the ID in that case.
+    Read commands: ACCOUNT can be the SYB account ID, the exact business name,
+    or any part of the name that matches only one tracked account (case and
+    accents ignored). ZONE works the same way within that account.
+    Write commands are strict: the ID, or the exact name (case ignored). A near
+    miss fails and lists similar names ("similar"). If an exact name matches
+    more than one (e.g. two zones called "Lobby" in different locations), the
+    command fails and lists the candidates with ID, location, current source and
+    baseline. Use the ID then.
 
 COMMANDS
   Read (no changes):
@@ -61,13 +65,18 @@ COMMANDS
                                         stop monitoring these zones (e.g. during a campaign).
                                         Their baselines are kept for when you tick them again.
     set-baseline ACCOUNT ZONE (--current | --source ID) [--revert-now]
-                                        --current: whatever the zone plays right now becomes
-                                        the baseline. --source: a playlist/schedule ID (from
+                                        --current: whatever the zone plays right now (read live
+                                        from SYB; fails if SYB can't be read) becomes the
+                                        baseline. --source: a playlist/schedule ID (from
                                         `sources` or your own SYB tools); the monitor checks it
-                                        exists in SYB. This only STORES the baseline. Add
+                                        exists in SYB, and adds a "warnings" entry (also printed
+                                        to stderr) if it isn't in the account's music library.
+                                        Curated SYB playlists are fine; just make sure it's the
+                                        one you meant. This only STORES the baseline. Add
                                         --revert-now to switch the zone to it immediately;
                                         otherwise it switches at the next poll if the zone is
-                                        ticked and auto-revert is on.
+                                        ticked and auto-revert is on. If the baseline is stored
+                                        but the switch fails, the error says so (exit 1).
     revert ACCOUNT ZONE                 switch the zone to its baseline now (SYB write)
     auto-revert ACCOUNT on|off          turn automatic switch-back on/off for the account
                                         ("on" needs at least one ticked zone with a baseline)
@@ -75,7 +84,7 @@ COMMANDS
     prevention ACCOUNT                  apply lockdown settings in SYB (account must be
                                         monitored). There is no "remove lockdown" command.
     resolve-alert ALERT_ID {acknowledged,ignored,manual-reverted} [--note TEXT]
-    prune-alerts --before ISO_TIME [--action X] [--only-open]
+    prune-alerts --before ISO_TIME [--action X] [--only-open] --yes
                                         delete old alert rows (history is lost)
     delete-account ACCOUNT --yes        stop tracking an account. Deletes its zones,
                                         baselines and alerts in the monitor. SYB is not
@@ -97,9 +106,10 @@ TYPICAL REQUESTS
 ERRORS
     401: token wrong, or not configured on the server (AGENT_TOKENS on Render).
     404: account/zone/alert not found in the monitor (try `accounts`, or `add-account`).
-    400: request refused; the message says why (e.g. no baseline yet).
+    400: request refused; the message says why (e.g. no baseline yet, unknown source ID).
+    429: SYB is rate-limiting; wait and retry.
     422: a revert ran but SYB still plays something else (often a SONOS zone).
-    502: SYB itself failed or refused; the message carries SYB's error.
+    502: SYB itself failed or refused (outage, permission); the message says which.
 """
 
 import argparse
@@ -128,6 +138,7 @@ class CliError(Exception):
 HINTS = {
     401: "Token rejected. Check SYB_MONITOR_TOKEN, and that the server has it in AGENT_TOKENS.",
     404: "Not found in the monitor. List with `accounts` / `alerts`, or add the account with `add-account`.",
+    429: "SYB is rate-limiting the monitor. Wait a minute and retry.",
     502: "SYB returned an error or was unreachable; the message carries SYB's reason. Retry later if it looks transient.",
     503: "The monitor is starting or down (Render). Retry in a minute.",
 }
@@ -168,14 +179,24 @@ def api(method, path, body=None, query=None):
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            raw = resp.read().decode("utf-8", "replace")
+            status = resp.status
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise CliError(
+                "The monitor answered HTTP %d but not with JSON: %s" % (status, raw[:200].strip()),
+                status=status,
+                hint="Check SYB_MONITOR_URL points at the monitor (not a proxy or maintenance page).",
+            )
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
         try:
             payload = json.loads(raw)
         except ValueError:
-            payload = {"error": raw[:500] or e.reason}
+            payload = {"error": "HTTP %d with a non-JSON body: %s" % (e.code, raw[:200].strip() or e.reason)}
         message = payload.get("error") if isinstance(payload, dict) else None
         detail = {k: v for k, v in payload.items() if k != "error"} if isinstance(payload, dict) else None
         raise CliError(
@@ -193,6 +214,10 @@ def api(method, path, body=None, query=None):
         raise CliError("Timed out after %ds calling %s" % (TIMEOUT_SECONDS, path))
 
 
+def warn(msg):
+    sys.stderr.write("warning: %s\n" % msg)
+
+
 def q(s):
     return urllib.parse.quote(s, safe="")
 
@@ -205,33 +230,69 @@ def fold(s):
     return "".join(c for c in s if unicodedata.category(c) != "Mn").lower().strip()
 
 
-def pick(items, ref, kind, name_key):
-    """Match by ID, then exact name, then unique substring."""
+def describe(it, name_key):
+    """Enough fields for an agent to tell look-alike candidates apart."""
+    d = {"id": it.get("id"), name_key: it.get(name_key)}
+    for k in ("locationName", "monitored", "lastSeenPlayFromName", "approvedPlayFromName"):
+        if k in it:
+            d[k] = it.get(k)
+    return d
+
+
+def pick(items, ref, kind, name_key, strict=False):
+    """Find one item by ID or name.
+
+    strict (all write commands): only the exact ID, or the exact name ignoring
+    case and surrounding spaces. Otherwise (reads) also accent-insensitive and
+    a unique substring.
+    """
     for it in items:
         if it.get("id") == ref:
             return it
-    f = fold(ref)
-    exact = [it for it in items if fold(it.get(name_key)) == f]
+    want = ref.strip().casefold()
+    exact = [it for it in items if (it.get(name_key) or "").strip().casefold() == want]
+    if not strict and not exact:
+        f = fold(ref)
+        exact = [it for it in items if fold(it.get(name_key)) == f]
     if len(exact) == 1:
         return exact[0]
-    partial = exact or [it for it in items if f and f in fold(it.get(name_key))]
-    if len(partial) == 1:
-        return partial[0]
-    if not partial:
-        raise CliError('No %s matches "%s".' % (kind, ref), status=404, hint=HINTS[404])
+    if exact:
+        candidates = exact
+    elif strict:
+        f = fold(ref)
+        near = [it for it in items if f and f in fold(it.get(name_key))]
+        raise CliError(
+            'No %s has the exact name or ID "%s". Write commands need the exact name or the ID.' % (kind, ref),
+            status=404,
+            detail={"similar": [describe(it, name_key) for it in near[:25]]} if near else None,
+        )
+    else:
+        f = fold(ref)
+        candidates = [it for it in items if f and f in fold(it.get(name_key))]
+        if len(candidates) == 1:
+            return candidates[0]
+        if not candidates:
+            raise CliError('No %s matches "%s".' % (kind, ref), status=404, hint=HINTS[404])
     raise CliError(
-        '"%s" matches %d %ss; use the ID.' % (ref, len(partial), kind),
-        detail={"candidates": [{"id": it["id"], name_key: it.get(name_key)} for it in partial[:25]]},
+        'More than one %s matches "%s" (%d found); use the ID.' % (kind, ref, len(candidates)),
+        detail={"candidates": [describe(it, name_key) for it in candidates[:25]]},
     )
 
 
-def resolve_account(ref):
+def resolve_account(ref, strict=False):
     accounts = api("GET", "/api/accounts")["accounts"]
-    return pick(accounts, ref, "tracked account", "businessName")
+    return pick(accounts, ref, "tracked account", "businessName", strict)
 
 
-def resolve_zone(account, ref):
-    return pick(account.get("zones", []), ref, "zone on %s" % account.get("businessName"), "name")
+def resolve_zone(account, ref, strict=False):
+    return pick(account.get("zones", []), ref, "zone on %s" % account.get("businessName"), "name", strict)
+
+
+def write_target(account_ref, zone_ref=None):
+    """Strict lookup for write commands: (account, zone or None)."""
+    acc = resolve_account(account_ref, strict=True)
+    zone = resolve_zone(acc, zone_ref, strict=True) if zone_ref is not None else None
+    return acc, zone
 
 
 # ───────────────────────────── Commands ─────────────────────────────
@@ -284,23 +345,25 @@ def cmd_audit(a):
 
 def cmd_add_account(a):
     matches = api("GET", "/api/syb/accounts", query={"q": a.syb_account})["accounts"]
-    target = pick(matches, a.syb_account, "SYB account", "businessName")
+    target = pick(matches, a.syb_account, "SYB account", "businessName", strict=True)
     return api("POST", "/api/accounts", body={"accountId": target["id"]})
 
 
 def cmd_sync(a):
-    acc = resolve_account(a.account)
+    acc, _ = write_target(a.account)
     return api("POST", "/api/accounts/%s/sync" % q(acc["id"]))
 
 
 def _set_monitored(a, monitored):
-    acc = resolve_account(a.account)
+    if a.all and a.zones:
+        raise CliError("Pass either zone names or --all, not both. Nothing changed.")
+    if not a.all and not a.zones:
+        raise CliError("Name at least one zone, or pass --all.")
+    acc, _ = write_target(a.account)
     if a.all:
         zone_ids = "all"
     else:
-        if not a.zones:
-            raise CliError("Name at least one zone, or pass --all.")
-        zone_ids = [resolve_zone(acc, z)["id"] for z in a.zones]
+        zone_ids = [resolve_zone(acc, z, strict=True)["id"] for z in a.zones]
     return api(
         "PATCH",
         "/api/accounts/%s/zones" % q(acc["id"]),
@@ -317,36 +380,48 @@ def cmd_untick(a):
 
 
 def cmd_set_baseline(a):
-    acc = resolve_account(a.account)
-    zone = resolve_zone(acc, a.zone)
+    acc, zone = write_target(a.account, a.zone)
     body = {"captureBaseline": True}
     if a.source:
         body["overrideBaseline"] = {"playFromId": a.source}
     path = "/api/accounts/%s/zones/%s" % (q(acc["id"]), q(zone["id"]))
-    result = {"baseline": api("PATCH", path, body=body)}
+    baseline = api("PATCH", path, body=body)
+    result = {"baseline": baseline}
+    if baseline.get("warning"):
+        result["warnings"] = [baseline["warning"]]
+        warn(baseline["warning"])
     if a.revert_now:
-        result["revert"] = api("POST", path + "/revert")
+        try:
+            result["revert"] = api("POST", path + "/revert")
+        except CliError as e:
+            stored = baseline.get("approvedPlayFromName") or baseline.get("approvedPlayFromId")
+            raise CliError(
+                'Baseline WAS stored (%s), but switching the zone to it now FAILED: %s' % (stored, e.message),
+                status=e.status,
+                hint="The baseline stays set. Retry with `revert`, or the poller switches it if the zone is "
+                "ticked and auto-revert is on.",
+                detail={"baseline": baseline, "revertError": e.detail},
+            )
     return result
 
 
 def cmd_revert(a):
-    acc = resolve_account(a.account)
-    zone = resolve_zone(acc, a.zone)
+    acc, zone = write_target(a.account, a.zone)
     return api("POST", "/api/accounts/%s/zones/%s/revert" % (q(acc["id"]), q(zone["id"])))
 
 
 def cmd_auto_revert(a):
-    acc = resolve_account(a.account)
+    acc, _ = write_target(a.account)
     return api("PATCH", "/api/accounts/%s" % q(acc["id"]), body={"autoRevertEnabled": a.state == "on"})
 
 
 def cmd_monitoring(a):
-    acc = resolve_account(a.account)
+    acc, _ = write_target(a.account)
     return api("PATCH", "/api/accounts/%s" % q(acc["id"]), body={"monitored": a.state == "on"})
 
 
 def cmd_prevention(a):
-    acc = resolve_account(a.account)
+    acc, _ = write_target(a.account)
     return api("POST", "/api/accounts/%s/prevention" % q(acc["id"]))
 
 
@@ -358,6 +433,8 @@ def cmd_resolve_alert(a):
 
 
 def cmd_prune_alerts(a):
+    if not a.yes:
+        raise CliError("prune-alerts needs --yes. It permanently deletes alert history.")
     body = {"beforeIso": a.before}
     if a.action:
         body["action"] = a.action
@@ -371,7 +448,7 @@ def cmd_delete_account(a):
         raise CliError(
             "delete-account needs --yes. It deletes the account's zones, baselines and alerts in the monitor.",
         )
-    acc = resolve_account(a.account)
+    acc, _ = write_target(a.account)
     return api("DELETE", "/api/accounts/%s" % q(acc["id"]))
 
 
@@ -475,6 +552,7 @@ def build_parser():
     sp.add_argument("--before", required=True, help="ISO time, e.g. 2026-11-01T00:00:00Z")
     sp.add_argument("--action")
     sp.add_argument("--only-open", action="store_true")
+    sp.add_argument("--yes", action="store_true", help="confirm")
 
     sp = add("delete-account", cmd_delete_account, "Stop tracking an account (local delete)")
     sp.add_argument("account")

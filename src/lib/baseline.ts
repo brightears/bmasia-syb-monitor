@@ -51,6 +51,7 @@ export async function syncZoneInventory(accountId: string): Promise<SyncResult> 
         where: { id: z.id },
         data: {
           name: z.name,
+          locationName: z.locationName ?? null,
           lastSeenPlayFromId: lastSeenId ?? undefined,
           lastSeenPlayFromName: lastSeenName ?? undefined,
           ...(liveLocked !== undefined ? { staffControlLocked: liveLocked } : {}),
@@ -63,6 +64,7 @@ export async function syncZoneInventory(accountId: string): Promise<SyncResult> 
           id: z.id,
           accountId,
           name: z.name,
+          locationName: z.locationName ?? null,
           lastSeenPlayFromId: lastSeenId ?? undefined,
           lastSeenPlayFromName: lastSeenName ?? undefined,
           staffControlLocked: liveLocked ?? false,

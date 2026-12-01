@@ -10,6 +10,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { authenticate } from "@/lib/auth";
+import { recordChange } from "@/lib/audit";
 import { pollAllMonitoredAccounts } from "@/lib/poll-core";
 
 export async function POST(req: NextRequest) {
@@ -17,6 +18,15 @@ export async function POST(req: NextRequest) {
   if (auth instanceof NextResponse) return auth;
   try {
     const results = await pollAllMonitoredAccounts();
+    await recordChange(auth, {
+      action: "poll.all",
+      summary: `polled all monitored accounts (${results.length})`,
+      notify: false,
+      details: {
+        accounts: results.length,
+        autoReverted: results.reduce((n, r) => n + (r.autoReverted ?? 0), 0),
+      },
+    });
     return NextResponse.json({ results });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });

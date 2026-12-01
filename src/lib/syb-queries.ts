@@ -506,35 +506,109 @@ const SCHEDULE_BY_ID_QUERY = `
   query ScheduleById($id: ID!) { schedule(id: $id) { id name } }
 `;
 
+export type SourceLookupFailure = "rate_limited" | "forbidden" | "error";
+
+/** A source lookup that failed for a reason other than "no such ID". */
+export class SourceLookupError extends Error {
+  kind: SourceLookupFailure;
+  constructor(kind: SourceLookupFailure, message: string) {
+    super(message);
+    this.name = "SourceLookupError";
+    this.kind = kind;
+  }
+}
+
+type LookupOutcome =
+  | { kind: "found"; source: SybSource }
+  | { kind: "not_found" }
+  | { kind: SourceLookupFailure; message: string };
+
+const NOT_FOUND_RE =
+  /not[ _-]?found|no such|does ?n[o']t exist|unknown (id|node)|invalid (id|global id)|could not (find|resolve|decode)|malformed|expected .*(playlist|schedule)|is not a (playlist|schedule)|wrong type/i;
+const RATE_LIMIT_RE = /rate.?limit|too many requests|throttl|quota/i;
+const FORBIDDEN_RE = /forbidden|unauthori[sz]ed|permission|not allowed|access denied/i;
+
+/** Sort one failed SYB call into not-found / rate-limited / forbidden / other. */
+function classifySybFailure(e: unknown): LookupOutcome {
+  if (!(e instanceof SybError)) {
+    return { kind: "error", message: (e as Error)?.message ?? String(e) };
+  }
+  const msgs = Array.isArray(e.errors)
+    ? (e.errors as Array<{ message?: string; extensions?: { code?: string } }>)
+        .map((x) => `${x.message ?? ""} ${x.extensions?.code ?? ""}`)
+        .join("; ")
+    : "";
+  const text = `${e.message} ${msgs}`;
+  if (e.status === 429 || RATE_LIMIT_RE.test(text)) return { kind: "rate_limited", message: e.message };
+  if (e.status === 401 || e.status === 403 || FORBIDDEN_RE.test(text)) {
+    return { kind: "forbidden", message: e.message };
+  }
+  if (e.status === 404 || (e.status === undefined && e.errors !== undefined && NOT_FOUND_RE.test(text))) {
+    return { kind: "not_found" };
+  }
+  // Other HTTP 4xx whose body says the ID doesn't exist (SYB may answer a bad ID with 400).
+  if (e.status !== undefined && e.status >= 400 && e.status < 500 && NOT_FOUND_RE.test(text)) {
+    return { kind: "not_found" };
+  }
+  return { kind: "error", message: e.message };
+}
+
+async function lookup(
+  query: string,
+  field: "playlist" | "schedule",
+  type: SybSource["type"],
+  id: string
+): Promise<LookupOutcome> {
+  try {
+    const d = await graphql<Record<string, { id?: string; name?: string | null } | null>>(query, { id });
+    const node = d[field];
+    if (node?.id) return { kind: "found", source: { id: node.id, name: node.name ?? null, type } };
+    return { kind: "not_found" };
+  } catch (e) {
+    return classifySybFailure(e);
+  }
+}
+
 /**
- * Look up a playlist or schedule by ID so a baseline set by ID gets a real name
- * and type (and a bad ID is caught before it becomes a baseline). Tries playlist
- * first, then schedule. Returns null when neither resolves.
+ * Look up a playlist or schedule by ID so a baseline gets the ID, name and type
+ * SYB has on record (and a bad ID is caught before it becomes a baseline).
+ * Both lookups run unless the playlist one finds it; a not-found on either
+ * (GraphQL error or HTTP 404) doesn't stop the other.
+ *
+ * Returns null only when both say "not found". Throws SourceLookupError when
+ * neither found it and at least one failed for another reason: rate limit,
+ * permission, or anything else (outage, missing token).
  */
 export async function resolveSource(id: string): Promise<SybSource | null> {
-  // A GraphQL-level error (e.g. "not found" / wrong node type) means "not this
-  // kind of source". Anything else (missing token, HTTP failure) is rethrown so
-  // an outage isn't reported as a bad ID.
-  const notFound = (e: unknown) => e instanceof SybError && e.errors !== undefined && e.status === undefined;
-  try {
-    const d = await graphql<{ playlist: { id: string; name?: string | null } | null }>(
-      PLAYLIST_BY_ID_QUERY,
-      { id }
+  const p = await lookup(PLAYLIST_BY_ID_QUERY, "playlist", "Playlist", id);
+  if (p.kind === "found") return p.source;
+  const s = await lookup(SCHEDULE_BY_ID_QUERY, "schedule", "Schedule", id);
+  if (s.kind === "found") return s.source;
+
+  const failures = [p, s].filter(
+    (o): o is { kind: SourceLookupFailure; message: string } =>
+      o.kind === "rate_limited" || o.kind === "forbidden" || o.kind === "error"
+  );
+  if (failures.length === 0) return null;
+  const pick = (k: SourceLookupFailure) => failures.find((f) => f.kind === k);
+  const rl = pick("rate_limited");
+  if (rl) {
+    throw new SourceLookupError(
+      "rate_limited",
+      `SYB is rate-limiting the monitor; couldn't check source ${id}. Try again in a minute. (${rl.message})`
     );
-    if (d.playlist?.id) return { id: d.playlist.id, name: d.playlist.name ?? null, type: "Playlist" };
-  } catch (e) {
-    if (!notFound(e)) throw e;
   }
-  try {
-    const d = await graphql<{ schedule: { id: string; name?: string | null } | null }>(
-      SCHEDULE_BY_ID_QUERY,
-      { id }
+  const fb = pick("forbidden");
+  if (fb) {
+    throw new SourceLookupError(
+      "forbidden",
+      `SYB refused the lookup of source ${id} (permission). The monitor's SYB token may not see it. (${fb.message})`
     );
-    if (d.schedule?.id) return { id: d.schedule.id, name: d.schedule.name ?? null, type: "Schedule" };
-  } catch (e) {
-    if (!notFound(e)) throw e;
   }
-  return null;
+  throw new SourceLookupError(
+    "error",
+    `Couldn't check source ${id} in SYB: ${failures[0].message}`
+  );
 }
 
 const MUSIC_LIBRARY_PLAYLISTS_QUERY = `

@@ -17,6 +17,8 @@ import { prisma } from "./prisma";
 import { actorDisplayName, type Actor } from "./auth";
 import { dispatchOpsMessage } from "./notify";
 
+const NOTICE_TIMEOUT_MS = 5_000;
+
 export interface ChangeRecord {
   action: string;
   /** Verb phrase without the actor: "set baseline of Acme / Lobby to Chill Mix". */
@@ -35,7 +37,8 @@ export async function recordChange(actor: Actor, rec: ChangeRecord): Promise<voi
   if (actor.kind === "agent" && rec.notify !== false) {
     const line = `SYB Monitor: ${actorDisplayName(actor)} ${rec.summary}${rec.ok === false ? " (failed)" : ""}`;
     try {
-      const res = await dispatchOpsMessage(line);
+      // Short timeout: the change is already made, a slow channel mustn't hold the response.
+      const res = await dispatchOpsMessage(line, { timeoutMs: NOTICE_TIMEOUT_MS });
       notice = res.channels.length > 0 ? res.channels.join(",") : null;
       if (res.errors.length > 0) {
         notice = [notice, `errors: ${res.errors.join("; ")}`].filter(Boolean).join(" | ");

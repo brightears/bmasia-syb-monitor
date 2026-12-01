@@ -207,11 +207,13 @@ async function postChat(webhook: string, ctx: NotifyContext): Promise<void> {
 async function postTelegram(
   botToken: string,
   chatId: string,
-  text: string
+  text: string,
+  timeoutMs?: number
 ): Promise<void> {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
   const res = await fetch(url, {
     method: "POST",
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       chat_id: chatId,
@@ -268,7 +270,10 @@ export async function dispatchAlert(ctx: NotifyContext): Promise<DispatchResult>
  * Plain-text ops message to the default Chat space + Telegram chat, for things
  * that aren't one account's alert (e.g. "the poller can't read SYB").
  */
-export async function dispatchOpsMessage(text: string): Promise<DispatchResult> {
+export async function dispatchOpsMessage(
+  text: string,
+  opts: { timeoutMs?: number } = {}
+): Promise<DispatchResult> {
   const channels: string[] = [];
   const errors: string[] = [];
 
@@ -279,6 +284,7 @@ export async function dispatchOpsMessage(text: string): Promise<DispatchResult> 
         method: "POST",
         headers: { "Content-Type": "application/json; charset=UTF-8" },
         body: JSON.stringify({ text }),
+        ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
       });
       if (!res.ok) {
         const body = await res.text().catch(() => "");
@@ -294,7 +300,7 @@ export async function dispatchOpsMessage(text: string): Promise<DispatchResult> 
   const tgChat = process.env.TELEGRAM_CHAT_ID;
   if (tgToken && tgChat) {
     try {
-      await postTelegram(tgToken, tgChat, text);
+      await postTelegram(tgToken, tgChat, text, opts.timeoutMs);
       channels.push("telegram");
     } catch (e) {
       errors.push(`telegram: ${(e as Error).message}`);

@@ -78,14 +78,19 @@ export interface Actor {
 }
 
 /**
- * Named agent tokens from AGENT_TOKENS: comma-separated `name:token` pairs, e.g.
+ * Named agent tokens from AGENT_TOKENS: `name:token` pairs separated by commas
+ * or newlines, e.g.
  *   AGENT_TOKENS="nina:<64 hex chars>"
  * Names are lower-case [a-z0-9_-]. Tokens shorter than 32 characters are ignored
  * (with a warning) so a typo can't create a guessable credential.
  */
+let parsedCache: { raw: string; tokens: Array<{ name: string; token: string }> } | null = null;
+
 export function parseAgentTokens(raw: string | undefined): Array<{ name: string; token: string }> {
+  // Parse (and warn) once per distinct value, not on every request.
+  if (parsedCache && parsedCache.raw === (raw ?? "")) return parsedCache.tokens;
   const out: Array<{ name: string; token: string }> = [];
-  for (const part of (raw ?? "").split(",")) {
+  for (const part of (raw ?? "").split(/[,\n\r]/)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const idx = trimmed.indexOf(":");
@@ -103,8 +108,16 @@ export function parseAgentTokens(raw: string | undefined): Array<{ name: string;
       console.warn(`[auth] AGENT_TOKENS token for "${name}" is shorter than 32 chars — ignored`);
       continue;
     }
+    if (out.some((t) => t.token === token)) {
+      console.warn(`[auth] AGENT_TOKENS token for "${name}" duplicates an earlier entry's token — ignored`);
+      continue;
+    }
+    if (out.some((t) => t.name === name)) {
+      console.warn(`[auth] AGENT_TOKENS has more than one token for "${name}" — all are accepted`);
+    }
     out.push({ name, token });
   }
+  parsedCache = { raw: raw ?? "", tokens: out };
   return out;
 }
 
